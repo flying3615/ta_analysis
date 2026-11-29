@@ -8,8 +8,14 @@ import { DonchianStrategy } from './strategies/DonchianStrategy.js';
 import {
   BREAKOUT_FILTERS,
   toDonchianFilter,
+  type BreakoutFilter,
   type FilterName,
 } from './donchianFilters.js';
+import {
+  SELECTION_DECISION_RULE,
+  buildSelectionConditions,
+  overlapShare,
+} from './selectionConditions.js';
 import {
   meetsFilterRule,
   splitTradesByFilter,
@@ -51,6 +57,7 @@ export interface CliOptions {
   filters?: FilterName[];
   nullModel?: number; // 随机入场对照的种子数
   rsSplit?: boolean; // 按相对强弱拆分基准交易
+  selectSplit?: boolean; // 按其他选股条件拆分基准交易
 }
 
 /** --rs-split 的随机入场对照使用的种子数（只作描述） */
@@ -75,7 +82,9 @@ export const CLI_USAGE = `用法: node dist/scripts/run-backtest.js --data <bars
                                      使用指定的过滤器组合（全部通过才入场）
   --null-model <n>                   随机入场对照：用 n 个随机种子，比较基准与随机入场（建议 20）
   --rs-split                         按信号日的相对强弱（12-1 动量）排名拆分基准交易，
-                                     附五分位表和随机入场对照`;
+                                     附五分位表和随机入场对照
+  --select-split                     按长期趋势、低波动、流动性 3 个选股条件拆分基准交易，
+                                     附与相对强弱的重叠和随机入场对照`;
 
 export function parseCliArgs(argv: string[]): CliOptions {
   const opts: Partial<CliOptions> = {
@@ -152,6 +161,9 @@ export function parseCliArgs(argv: string[]): CliOptions {
       case '--rs-split':
         opts.rsSplit = true;
         break;
+      case '--select-split':
+        opts.selectSplit = true;
+        break;
       case '--null-model': {
         const n = number(i++, flag);
         if (!Number.isInteger(n) || n < 1) {
@@ -182,6 +194,14 @@ export function parseCliArgs(argv: string[]): CliOptions {
   if (!opts.data) throw new Error(`缺少 --data\n\n${CLI_USAGE}`);
   if (opts.nullModel && (opts.compare || opts.filters)) {
     throw new Error('--null-model 不能与 --compare 或 --filter 同时使用');
+  }
+  if (
+    opts.selectSplit &&
+    (opts.rsSplit || opts.nullModel || opts.compare || opts.filters)
+  ) {
+    throw new Error(
+      '--select-split 不能与 --rs-split、--null-model、--compare 或 --filter 同时使用'
+    );
   }
   if (opts.rsSplit && (opts.nullModel || opts.compare || opts.filters)) {
     throw new Error(
@@ -398,6 +418,158 @@ function controlRow(label: string, splits: FilterSplit[]): string {
   );
 }
 
+/** 随机入场对照：校准入场概率后，用 RS_CONTROL_SEEDS 个种子各跑一次 */
+async function randomControlTrades(
+  dataBySymbol: Record<string, Candle[]>,
+  result: PortfolioResult,
+  opts: CliOptions,
+  io: CliIo
+): Promise<{ probability: number; runs: SymbolTrade[][] }> {
+  const runOptions = {
+    backtestConfig: {
+      commissionPerTrade: opts.commission,
+      slippageBps: opts.slippageBps,
+      warmupBars: 56,
+    },
+    riskAtrMultiple: opts.riskAtr,
+  };
+  const probability = await calibrateRandomEntry(
+    dataBySymbol,
+    result.overall.tradeCount,
+    { ...runOptions, onProgress: io.progress }
+  );
+  const runs: SymbolTrade[][] = [];
+  for (let seed = 1; seed <= RS_CONTROL_SEEDS; seed++) {
+    const random = await runRandomEntry(
+      dataBySymbol,
+      probability,
+      seed,
+      runOptions
+    );
+    runs.push(random.trades);
+    io.progress?.(`随机种子 ${seed}/${RS_CONTROL_SEEDS}`);
+  }
+  return { probability, runs };
+}
+
+// eslint-disable-next-line no-unused-vars -- 函数类型参数名的误报
+type PickSplit = (c: FilterComparison) => FilterSplit | undefined;
+
+/** 选股条件的事先写定标准（见 SELECTION_DECISION_RULE） */
+const SELECTION_RULE_OPTIONS = {
+  minT: 2.5,
+  minKeptFraction: 0,
+  minOosGroup: 300,
+};
+
+/** 把过滤器的结论反过来：用于统计不通过组 */
+function negate(f: BreakoutFilter): BreakoutFilter {
+  return {
+    ...f,
+    evaluate(history, i, direction) {
+      const v = f.evaluate(history, i, direction);
+      return v === 'undecided' ? v : v === 'pass' ? 'fail' : 'pass';
+    },
+  };
+}
+
+async function selectionSections(args: {
+  result: PortfolioResult;
+  dataBySymbol: Record<string, Candle[]>;
+  splitDate?: Date;
+  splitLabel?: string;
+  opts: CliOptions;
+  io: CliIo;
+}): Promise<string[]> {
+  const { result, dataBySymbol, splitDate, splitLabel, opts, io } = args;
+  const conditions = buildSelectionConditions(dataBySymbol);
+  const split = (trades: SymbolTrade[], f: BreakoutFilter) =>
+    splitTradesByFilter(trades, dataBySymbol, f, splitDate, {
+      undecidedAs: 'exclude',
+    });
+  const base = conditions.map(f => [f, split(result.trades, f)] as const);
+  const rows = (pick: PickSplit) =>
+    base.map(([f, c]) => [f.label, pick(c)!] as [string, FilterSplit]);
+
+  const sections = [
+    '## 选股条件拆分（主要对比）\n\n' +
+      '对基准的每笔交易，在信号日判断选股条件，比较通过组和不通过组的 R。' +
+      '3 个条件使用同一批交易（共同样本），无法判断的交易不计入任何一组，只在最后一列计数。\n\n' +
+      `### 全部交易\n\n${splitTable(rows(c => c.all))}`,
+  ];
+  if (splitDate) {
+    sections.push(
+      `### 样本内（入场日 < ${splitLabel}）\n\n${splitTable(rows(c => c.inSample))}`,
+      `### 样本外（入场日 ≥ ${splitLabel}）\n\n${splitTable(rows(c => c.outOfSample))}`
+    );
+  }
+  sections.push(
+    '**是否满足事先写定的标准（本模式）：**\n\n' +
+      base
+        .map(
+          ([f, c]) =>
+            `- ${f.label}：${meetsFilterRule(c, SELECTION_RULE_OPTIONS) ? '满足' : '不满足'}`
+        )
+        .join('\n')
+  );
+
+  // 与相对强弱的重叠（只作描述）
+  const rs = relativeStrengthFilter(buildRankTable(dataBySymbol));
+  const pct = (v: number | undefined) =>
+    v === undefined ? '-' : `${fmt(v * 100, 1)}%`;
+  sections.push(
+    '## 与相对强弱前 20% 的重叠（只作描述）\n\n' +
+      '通过组（或不通过组）的交易中，信号日同时在相对强弱前 20% 的比例。两组比例差得越多，条件和动量越相关。\n\n' +
+      [
+        '| 条件 | 通过组中 | 不通过组中 |',
+        '|---|---|---|',
+        ...conditions.map(
+          f =>
+            `| ${f.label} | ${pct(overlapShare(result.trades, dataBySymbol, f, rs))} | ` +
+            `${pct(overlapShare(result.trades, dataBySymbol, negate(f), rs))} |`
+        ),
+      ].join('\n')
+  );
+
+  // 随机入场对照（只作描述）
+  const { probability, runs } = await randomControlTrades(
+    dataBySymbol,
+    result,
+    opts,
+    io
+  );
+  const controlLines: string[] = [];
+  for (const [f, c] of base) {
+    const controls = runs.map(trades => split(trades, f));
+    const periods: [string, PickSplit][] = [['全部', x => x.all]];
+    if (splitDate) {
+      periods.push(['样本内', x => x.inSample], ['样本外', x => x.outOfSample]);
+    }
+    for (const [period, pick] of periods) {
+      controlLines.push(
+        controlRow(`${f.label}：基准，${period}`, [pick(c)!]),
+        controlRow(
+          `${f.label}：随机，${period}`,
+          controls.map(x => pick(x)!)
+        )
+      );
+    }
+  }
+  sections.push(
+    '## 随机入场对照（只作描述）\n\n' +
+      `对随机入场的交易做同样的拆分。入场概率校准为每根K线 ${probability.toExponential(3)}，` +
+      `出场规则和风险单位与基准相同，只做多。随机行为 ${RS_CONTROL_SEEDS} 个种子的均值。` +
+      '解读见判断标准的最后一段。\n\n' +
+      [
+        '| 运行 | 通过 / 不通过 | 通过组平均 R | 不通过组平均 R | 差值 | 差值范围 |',
+        '|---|---|---|---|---|---|',
+        ...controlLines,
+      ].join('\n'),
+    SELECTION_DECISION_RULE
+  );
+  return sections;
+}
+
 async function relativeStrengthSections(args: {
   result: PortfolioResult;
   dataBySymbol: Record<string, Candle[]>;
@@ -464,30 +636,13 @@ async function relativeStrengthSections(args: {
   );
 
   // 随机入场对照（只作描述）
-  const runOptions = {
-    backtestConfig: {
-      commissionPerTrade: opts.commission,
-      slippageBps: opts.slippageBps,
-      warmupBars: 56,
-    },
-    riskAtrMultiple: opts.riskAtr,
-  };
-  const probability = await calibrateRandomEntry(
+  const { probability, runs } = await randomControlTrades(
     dataBySymbol,
-    result.overall.tradeCount,
-    { ...runOptions, onProgress: io.progress }
+    result,
+    opts,
+    io
   );
-  const controls: FilterComparison[] = [];
-  for (let seed = 1; seed <= RS_CONTROL_SEEDS; seed++) {
-    const random = await runRandomEntry(
-      dataBySymbol,
-      probability,
-      seed,
-      runOptions
-    );
-    controls.push(split(random.trades));
-    io.progress?.(`随机种子 ${seed}/${RS_CONTROL_SEEDS}`);
-  }
+  const controls = runs.map(split);
   const controlRows = [
     controlRow('基准：全部', [base.all]),
     controlRow(
@@ -624,6 +779,17 @@ export async function runBacktestCli(
         result,
         dataBySymbol,
         table: buildRankTable(dataBySymbol),
+        splitDate,
+        splitLabel: opts.splitDate,
+        opts,
+        io,
+      }))
+    );
+  } else if (opts.selectSplit) {
+    sections.push(
+      ...(await selectionSections({
+        result,
+        dataBySymbol,
         splitDate,
         splitLabel: opts.splitDate,
         opts,

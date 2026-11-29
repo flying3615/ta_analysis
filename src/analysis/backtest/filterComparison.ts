@@ -138,16 +138,27 @@ export function splitTradesByFilter(
 
 /**
  * 事先写定的过滤器标准（见 cli.ts 的 DECISION_RULE）：
- * ① 样本外差值 > 0 且 t > 2；② 样本内差值 > 0；③ 全部交易的保留比例 ≥ 30%。
+ * ① 样本外差值 > 0 且 t > minT；② 样本内差值 > 0；③ 全部交易的保留比例 ≥ minKeptFraction；
+ * 另可要求样本外两组各至少 minOosGroup 笔交易。
  * 没有样本切分或统计量无法计算时不满足。
  */
-export function meetsFilterRule(c: FilterComparison): boolean {
+export function meetsFilterRule(
+  c: FilterComparison,
+  options: {
+    minT?: number;
+    minKeptFraction?: number;
+    minOosGroup?: number;
+  } = {}
+): boolean {
+  const { minT = 2, minKeptFraction = 0.3, minOosGroup = 0 } = options;
   const { all, inSample, outOfSample } = c;
   if (!inSample || !outOfSample) return false;
   return (
     (outOfSample.diffR ?? 0) > 0 &&
-    (outOfSample.t ?? 0) > 2 &&
+    (outOfSample.t ?? 0) > minT &&
     (inSample.diffR ?? 0) > 0 &&
-    all.keptFraction >= 0.3
+    all.keptFraction >= minKeptFraction &&
+    outOfSample.pass.count >= minOosGroup &&
+    outOfSample.fail.count >= minOosGroup
   );
 }

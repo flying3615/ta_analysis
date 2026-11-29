@@ -85,6 +85,15 @@ describe('parseCliArgs', () => {
     ).toThrow(/--rs-split/);
   });
 
+  it('reads --select-split', () => {
+    expect(parseCliArgs(['--data', 'x', '--select-split']).selectSplit).toBe(
+      true
+    );
+    expect(() =>
+      parseCliArgs(['--data', 'x', '--select-split', '--rs-split'])
+    ).toThrow(/--select-split/);
+  });
+
   it('rejects a missing --data, an unknown option and a bad number', () => {
     expect(() => parseCliArgs([])).toThrow(/--data/);
     expect(() => parseCliArgs(['--data', 'x', '--bogus'])).toThrow(/--bogus/);
@@ -269,5 +278,32 @@ describe('runBacktestCli', () => {
       /\| 相对强弱前 20% \| 0 \/ 0 \| 0% \| - \| - \| - \| - \| 2 \|/
     );
     expect(text).toContain('不满足');
+  });
+
+  it('splits the baseline by the selection conditions using --select-split', async () => {
+    const { io } = memoryIo({ 'bars.csv': csv });
+    const text = await runBacktestCli(
+      [
+        '--data',
+        'bars.csv',
+        '--long-only',
+        '--select-split',
+        '--split-date',
+        '2020-03-01',
+      ],
+      io
+    );
+    expect(text).toContain('选股条件拆分');
+    for (const label of ['长期趋势', '低波动', '流动性']) {
+      expect(text).toContain(label);
+    }
+    expect(text).toContain('相对强弱前 20% 的重叠');
+    expect(text).toContain('随机入场对照');
+    expect(text).toContain('t > 2.5');
+    // 合成数据历史太短，全部无法判断
+    expect(text).toMatch(
+      /\| 长期趋势 \| 0 \/ 0 \| 0% \| - \| - \| - \| - \| 2 \|/
+    );
+    expect(text).toMatch(/长期趋势：不满足/);
   });
 });

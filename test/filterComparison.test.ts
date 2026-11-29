@@ -188,6 +188,37 @@ describe('meetsFilterRule', () => {
     ).toBe(false);
   });
 
+  it('accepts a higher t threshold and a minimum group size instead of a kept share', () => {
+    const opts = { minT: 2.5, minKeptFraction: 0, minOosGroup: 300 };
+    const big = (over: Partial<FilterSplit>) =>
+      split({
+        pass: { count: 300, avgR: 0.5, winRate: 0.5, profitFactor: 1, sdR: 1 },
+        fail: { count: 400, avgR: 0.1, winRate: 0.4, profitFactor: 1, sdR: 1 },
+        ...over,
+      });
+    const c: FilterComparison = {
+      all: split({ keptFraction: 0.1 }),
+      inSample: split({}),
+      outOfSample: big({ t: 2.6 }),
+    };
+    expect(meetsFilterRule(c, opts)).toBe(true);
+    expect(meetsFilterRule({ ...c, outOfSample: big({ t: 2.4 }) }, opts)).toBe(
+      false
+    );
+    expect(
+      meetsFilterRule(
+        {
+          ...c,
+          outOfSample: big({
+            t: 3,
+            fail: { count: 299, avgR: 0, winRate: 0, profitFactor: 0, sdR: 1 },
+          }),
+        },
+        opts
+      )
+    ).toBe(false);
+  });
+
   it('fails without a sample split or with undefined statistics', () => {
     expect(meetsFilterRule({ all: split({}) })).toBe(false);
     expect(

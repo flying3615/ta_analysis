@@ -52,24 +52,31 @@ function countBelow(sorted: number[], value: number): number {
   return lo;
 }
 
+/* eslint-disable no-unused-vars -- 函数类型参数名的误报 */
+/** 第 i 根K线的取值；无法计算时返回 undefined */
+export type BarValue = (candles: Candle[], i: number) => number | undefined;
+/* eslint-enable no-unused-vars */
+
 /**
- * 每个日期，在当天有K线且历史足够的股票中按动量排名。
- * 只用到该日期及之前的收盘价。可排名的股票少于 minUniverse 只的日期不收录。
+ * 横截面排名：每个日期，在当天有K线且 value 有效的股票中排名。
+ * 百分位 = 严格低于它的股票数 ÷ (n − 1)。可排名的股票少于 minUniverse 只的日期不收录。
+ * value 只应使用第 i 根及之前的K线。
  */
-export function buildRankTable(
+export function buildCrossSectionRanks(
   dataBySymbol: Record<string, Candle[]>,
-  options: RankOptions = {}
+  value: BarValue,
+  options: { minUniverse?: number } = {}
 ): RankTable {
-  const { lookback = 252, skip = 21, minUniverse = 50 } = options;
+  const { minUniverse = 50 } = options;
   const byDate = new Map<number, Map<string, number>>();
   for (const [symbol, candles] of Object.entries(dataBySymbol)) {
-    for (let i = lookback; i < candles.length; i++) {
-      const m = momentum(candles, i, lookback, skip);
-      if (m === undefined) continue;
+    for (let i = 0; i < candles.length; i++) {
+      const v = value(candles, i);
+      if (v === undefined || !Number.isFinite(v)) continue;
       const key = candles[i].timestamp.getTime();
       const day = byDate.get(key) ?? new Map<string, number>();
       byDate.set(key, day);
-      day.set(symbol, m);
+      day.set(symbol, v);
     }
   }
   const table: RankTable = new Map();
@@ -78,15 +85,29 @@ export function buildRankTable(
     if (n < minUniverse || n < 2) continue;
     const sorted = [...day.values()].sort((a, b) => a - b);
     const ranks = new Map<string, number>();
-    for (const [symbol, m] of day) {
-      ranks.set(symbol, countBelow(sorted, m) / (n - 1));
+    for (const [symbol, v] of day) {
+      ranks.set(symbol, countBelow(sorted, v) / (n - 1));
     }
     table.set(key, ranks);
   }
   return table;
 }
 
-function rankOf(table: RankTable, candle: Candle | undefined) {
+/** 按 12-1 动量的横截面排名 */
+export function buildRankTable(
+  dataBySymbol: Record<string, Candle[]>,
+  options: RankOptions = {}
+): RankTable {
+  const { lookback = 252, skip = 21, minUniverse = 50 } = options;
+  return buildCrossSectionRanks(
+    dataBySymbol,
+    (candles, i) => momentum(candles, i, lookback, skip),
+    { minUniverse }
+  );
+}
+
+/** 某根K线在排名表中的百分位；没有排名时为 undefined */
+export function rankOf(table: RankTable, candle: Candle | undefined) {
   if (!candle) return undefined;
   return table.get(candle.timestamp.getTime())?.get(candle.symbol);
 }
