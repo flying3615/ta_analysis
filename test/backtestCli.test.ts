@@ -110,6 +110,28 @@ describe('parseCliArgs', () => {
     }
   });
 
+  it('reads --exit-attribution only with the plain Donchian strategy', () => {
+    expect(
+      parseCliArgs(['--data', 'x', '--exit-attribution', '20']).exitAttribution
+    ).toBe(20);
+    expect(() =>
+      parseCliArgs(['--data', 'x', '--exit-attribution', '0'])
+    ).toThrow(/--exit-attribution/);
+    for (const extra of [
+      ['--strategy', 'donchian-plan'],
+      ['--strategy', 'mean-reversion'],
+      ['--null-model', '5'],
+      ['--compare'],
+      ['--filter', 'volume'],
+      ['--rs-split'],
+      ['--select-split'],
+    ]) {
+      expect(() =>
+        parseCliArgs(['--data', 'x', '--exit-attribution', '5', ...extra])
+      ).toThrow(/--exit-attribution/);
+    }
+  });
+
   it('rejects a missing --data, an unknown option and a bad number', () => {
     expect(() => parseCliArgs([])).toThrow(/--data/);
     expect(() => parseCliArgs(['--data', 'x', '--bogus'])).toThrow(/--bogus/);
@@ -341,5 +363,28 @@ describe('runBacktestCli', () => {
     expect(text).toContain('上升趋势中随便哪一天');
     expect(text).toContain('RSI(2) < 10');
     expect(text).not.toContain('唐奇安突破本身有优势');
+  });
+
+  it('compares the trend exit with a fixed holding using --exit-attribution', async () => {
+    const { io } = memoryIo({ 'bars.csv': csv });
+    const text = await runBacktestCli(
+      [
+        '--data',
+        'bars.csv',
+        '--long-only',
+        '--exit-attribution',
+        '2',
+        '--split-date',
+        '2020-03-01',
+      ],
+      io
+    );
+    expect(text).toContain('出场归因');
+    expect(text).toContain('固定持有');
+    expect(text).toContain('第 5 百分位 R');
+    expect(text).toContain('唐奇安基准自己的交易');
+    expect(text).toContain('每根持有K线');
+    expect(text).toMatch(/结论：(趋势跟踪的出场|固定持有|平均值没有区别)/);
+    expect(text).toContain('只用这一个 H');
   });
 });

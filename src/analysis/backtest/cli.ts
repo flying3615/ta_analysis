@@ -19,6 +19,13 @@ import {
   type FilterName,
 } from './donchianFilters.js';
 import {
+  EXIT_DECISION_RULE,
+  runExitAttribution,
+  type ArmStats,
+  type ExitVerdict,
+  type PeriodStats,
+} from './exitAttribution.js';
+import {
   SELECTION_DECISION_RULE,
   buildSelectionConditions,
   overlapShare,
@@ -65,6 +72,7 @@ export interface CliOptions {
   nullModel?: number; // 随机入场对照的种子数
   rsSplit?: boolean; // 按相对强弱拆分基准交易
   selectSplit?: boolean; // 按其他选股条件拆分基准交易
+  exitAttribution?: number; // 出场归因的种子数
 }
 
 /** --rs-split 的随机入场对照使用的种子数（只作描述） */
@@ -93,7 +101,9 @@ export const CLI_USAGE = `用法: node dist/scripts/run-backtest.js --data <bars
   --rs-split                         按信号日的相对强弱（12-1 动量）排名拆分基准交易，
                                      附五分位表和随机入场对照
   --select-split                     按长期趋势、低波动、流动性 3 个选股条件拆分基准交易，
-                                     附与相对强弱的重叠和随机入场对照`;
+                                     附与相对强弱的重叠和随机入场对照
+  --exit-attribution <n>             出场归因：随机入场 + 唐奇安出场，与同一批入场 + 固定持有比较
+                                     （n 个随机种子，建议 20；只用于 donchian，只做多）`;
 
 export function parseCliArgs(argv: string[]): CliOptions {
   const opts: Partial<CliOptions> = {
@@ -179,6 +189,14 @@ export function parseCliArgs(argv: string[]): CliOptions {
       case '--select-split':
         opts.selectSplit = true;
         break;
+      case '--exit-attribution': {
+        const n = number(i++, flag);
+        if (!Number.isInteger(n) || n < 1) {
+          throw new Error(`${flag} 需要一个正整数（随机种子数）`);
+        }
+        opts.exitAttribution = n;
+        break;
+      }
       case '--null-model': {
         const n = number(i++, flag);
         if (!Number.isInteger(n) || n < 1) {
@@ -209,6 +227,19 @@ export function parseCliArgs(argv: string[]): CliOptions {
   if (!opts.data) throw new Error(`缺少 --data\n\n${CLI_USAGE}`);
   if (opts.nullModel && (opts.compare || opts.filters)) {
     throw new Error('--null-model 不能与 --compare 或 --filter 同时使用');
+  }
+  if (
+    opts.exitAttribution &&
+    (opts.strategy !== 'donchian' ||
+      opts.nullModel ||
+      opts.compare ||
+      opts.filters ||
+      opts.rsSplit ||
+      opts.selectSplit)
+  ) {
+    throw new Error(
+      '--exit-attribution 只用于 --strategy donchian，不能与 --null-model、--compare、--filter、--rs-split 或 --select-split 同时使用'
+    );
   }
   if (
     opts.strategy === 'mean-reversion' &&
@@ -702,6 +733,165 @@ async function relativeStrengthSections(args: {
   return sections;
 }
 
+const VERDICT_TEXT: Record<ExitVerdict, string> = {
+  'exit-better': '趋势跟踪的出场提高了每笔期望',
+  'fixed-better': '固定持有更好',
+  'no-difference': '平均值没有区别',
+};
+
+async function exitAttributionSections(args: {
+  result: PortfolioResult;
+  dataBySymbol: Record<string, Candle[]>;
+  splitDate?: Date;
+  splitLabel?: string;
+  opts: CliOptions;
+  io: CliIo;
+}): Promise<string[]> {
+  const { result, dataBySymbol, splitDate, splitLabel, opts, io } = args;
+  const res = await runExitAttribution(dataBySymbol, result, {
+    seeds: opts.exitAttribution!,
+    riskAtrMultiple: opts.riskAtr,
+    splitDate,
+    backtestConfig: {
+      commissionPerTrade: opts.commission,
+      slippageBps: opts.slippageBps,
+      warmupBars: 56,
+    },
+    onProgress: io.progress,
+  });
+  const runs = res.seedRuns;
+  const avgOf = (xs: number[]) => mean(xs);
+  const pairsMean = avgOf(runs.map(r => r.pairs.length));
+  const excludedMean = avgOf(runs.map(r => r.excluded));
+
+  // eslint-disable-next-line no-unused-vars -- 函数类型参数名的误报
+  type Pick = (p: PeriodStats) => ArmStats | undefined;
+  const periods: [string, Pick, number[]][] = [
+    ['全部', p => p.all, res.allDiffs],
+  ];
+  if (splitDate) {
+    periods.push(
+      [`样本内（< ${splitLabel}）`, p => p.inSample, res.inSampleDiffs],
+      [`样本外（≥ ${splitLabel}）`, p => p.outOfSample, res.outOfSampleDiffs]
+    );
+  }
+  const n = runs.length;
+  const mainRows = periods.map(([label, pick, diffs]) => {
+    const a = avgOf(runs.map(r => pick(r.a)!.metrics.avgR));
+    const b = avgOf(runs.map(r => pick(r.b)!.metrics.avgR));
+    return (
+      `| ${label} | ${fmt(a, 3)} | ${fmt(b, 3)} | ${signed(avgOf(diffs))} | ` +
+      `${signed(Math.min(...diffs))} ~ ${signed(Math.max(...diffs))} | ` +
+      `${diffs.filter(d => d > 0).length} / ${n} | ${diffs.filter(d => d < 0).length} / ${n} |`
+    );
+  });
+
+  // 尾部指标（只作描述）：各种子的均值，全部交易
+  const tailRow = (label: string, stats: ArmStats[]) => {
+    // eslint-disable-next-line no-unused-vars -- 函数类型参数名的误报
+    const m = (f: (s: ArmStats) => number) => avgOf(stats.map(f));
+    return (
+      `| ${label} | ${fmt(
+        m(s => s.metrics.avgR),
+        3
+      )} | ${fmt(
+        m(s => s.metrics.medianR),
+        3
+      )} | ` +
+      `${fmt(m(s => s.metrics.winRate) * 100, 1)}% | ${fmt(
+        m(s => s.p5R),
+        2
+      )} | ${fmt(
+        m(s => s.worstR),
+        2
+      )} | ` +
+      `${fmt(
+        m(s => s.metrics.maxDrawdownR),
+        1
+      )} | ${fmt(
+        m(s => s.metrics.maxConsecutiveLosses),
+        1
+      )} | ` +
+      `${fmt(
+        m(s => s.metrics.avgHoldingBars),
+        1
+      )} | ${signed(m(s => s.avgPct))}% | ${signed(
+        m(s => s.pctPerBar),
+        4
+      )}% |`
+    );
+  };
+  const tailHeader = [
+    '| 组 | 平均 R | R 中位数 | 胜率 | 第 5 百分位 R | 最差一笔 R | 最大回撤（R） | 最长连亏 | 平均持有K线数 | 每笔收益率 | 每根持有K线收益率 |',
+    '|---|---|---|---|---|---|---|---|---|---|---|',
+  ];
+
+  const d = res.donchian;
+  const donchianRows = periods.map(([label, pick]) => {
+    const a = pick(d.a)!.metrics.avgR;
+    const b = pick(d.b)!.metrics.avgR;
+    return `| ${label} | ${fmt(a, 3)} | ${fmt(b, 3)} | ${signed(a - b)} |`;
+  });
+
+  const driftRows = periods.map(([label, pick], k) => {
+    const drift = [res.drift.all, res.drift.inSample, res.drift.outOfSample][k];
+    const a = avgOf(runs.map(r => pick(r.a)!.pctPerBar));
+    const b = avgOf(runs.map(r => pick(r.b)!.pctPerBar));
+    return (
+      `| ${label} | ${drift === undefined ? '-' : signed(drift, 4)}% | ${signed(a, 4)}% | ${signed(b, 4)}% | ` +
+      `${signed(pick(d.a)!.pctPerBar, 4)}% | ${signed(pick(d.b)!.pctPerBar, 4)}% |`
+    );
+  });
+
+  return [
+    '## 出场归因\n\n' +
+      `A 组：随机入场 + 唐奇安出场（入场概率每根K线 ${res.probability.toExponential(3)}，${n} 个种子）。` +
+      `B 组：A 组的同一批交易，固定持有 H = ${res.holding} 根K线（A 组持有K线数的中位数为 ${res.holdingMedian}）。` +
+      `每个种子平均 ${fmt(pairsMean, 0)} 对交易，另有 ${fmt(excludedMean, 0)} 笔超出数据范围或在最后一根K线平仓，两组都不计入。\n\n` +
+      [
+        '| 区间 | A 平均 R | B 平均 R | 差值（A − B） | 差值范围 | 差值 > 0 的种子 | 差值 < 0 的种子 |',
+        '|---|---|---|---|---|---|---|',
+        ...mainRows,
+      ].join('\n') +
+      `\n\n**结论：${VERDICT_TEXT[res.verdict]}。**`,
+    '## 尾部和风险（只作描述）\n\n' +
+      '全部交易，各种子的均值。最大回撤和最长连亏按出场日期排列，没有考虑同时持仓。\n\n' +
+      [
+        ...tailHeader,
+        tailRow(
+          'A：唐奇安出场',
+          runs.map(r => r.a.all)
+        ),
+        tailRow(
+          `B：固定持有 ${res.holding} 根`,
+          runs.map(r => r.b.all)
+        ),
+      ].join('\n'),
+    '## 唐奇安基准自己的交易（只作描述）\n\n' +
+      `把唐奇安基准的交易按同样的入场重放，固定持有 ${d.holding} 根K线（基准平均持有K线数），不计入 ${d.excluded} 笔。\n\n` +
+      [
+        '| 区间 | 唐奇安出场平均 R | 固定持有平均 R | 差值 |',
+        '|---|---|---|---|',
+        ...donchianRows,
+      ].join('\n') +
+      '\n\n' +
+      [
+        ...tailHeader,
+        tailRow('唐奇安入场 + 唐奇安出场', [d.a.all]),
+        tailRow(`唐奇安入场 + 固定持有 ${d.holding} 根`, [d.b.all]),
+      ].join('\n'),
+    '## 与"只靠上涨"比较（只作描述）\n\n' +
+      '每根持有K线的平均收益率（%）。"股票池"= 全部股票第 56 根K线之后每日开盘到次日开盘的平均涨跌幅，' +
+      '即一直持有全部股票、不做任何选择时每天平均得到的收益。这个参考同样受幸存者偏差影响。\n\n' +
+      [
+        '| 区间 | 股票池 | 随机 A | 随机 B | 唐奇安 A | 唐奇安 B |',
+        '|---|---|---|---|---|---|',
+        ...driftRows,
+      ].join('\n'),
+    EXIT_DECISION_RULE,
+  ];
+}
+
 /** 每笔净收益率（净盈亏 ÷ 入场金额）的平均值和中位数 */
 function returnPctLine(trades: SymbolTrade[]): string {
   const rs = trades
@@ -832,6 +1022,17 @@ export async function runBacktestCli(
         result,
         dataBySymbol,
         table: buildRankTable(dataBySymbol),
+        splitDate,
+        splitLabel: opts.splitDate,
+        opts,
+        io,
+      }))
+    );
+  } else if (opts.exitAttribution) {
+    sections.push(
+      ...(await exitAttributionSections({
+        result,
+        dataBySymbol,
         splitDate,
         splitLabel: opts.splitDate,
         opts,
