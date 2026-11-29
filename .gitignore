@@ -34,3 +34,9 @@ yarn-error.log*
 /bars-all.csv
 /bars-nasdaq.csv
 .bars-cache/
+/bars-2006.csv
+/bars-2006-test.csv
+/bars-symbols-test.txt
+.bars-cache-2006/
+.bars-cache-2006-test/
+bars-failures.json

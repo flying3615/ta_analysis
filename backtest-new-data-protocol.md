@@ -11,12 +11,42 @@
 
 ## 新数据
 
-| 数据            | 说明                                                                 |
-| --------------- | -------------------------------------------------------------------- |
-| A. 更早的年份   | 同一批股票（`bars-symbols.txt`），入场日期在 2006-01-01 ~ 2016-11-24 |
-| B. App 的股票池 | App 实际标记过的股票，日期范围由数据决定                             |
+| 数据            | 说明                                                                                                                                                                                           |
+| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A. 更早的年份   | 同一批股票（`bars-symbols.txt`），抓取 2006-11-25 ~ 2016-11-24（接口每次最多 10 年）。前约 253 根K线用于预热，所以有效入场大约从 2007 年底开始，到 2016-11-24 结束。与 `bars-all.csv` 没有重叠 |
+| B. App 的股票池 | App 实际标记过的股票，日期范围由数据决定                                                                                                                                                       |
 
 新数据**整体作为一个样本外区间**，不再切分样本内和样本外。
+
+### 抓取数据 A（在 Mac 上）
+
+先用 2–3 只股票试一下，确认接口返回 2016 年以前的数据：
+
+```bash
+printf 'AAPL\nMSFT\nJPM\n' > bars-symbols-test.txt
+node scripts/fetch-nasdaq-bars.mjs --symbols-file bars-symbols-test.txt \
+  --start 2006-11-25 --end 2016-11-24 --cache .bars-cache-2006-test --out bars-2006-test.csv
+```
+
+确认日期范围正确后，再抓全部：
+
+```bash
+node scripts/fetch-nasdaq-bars.mjs --symbols-file bars-symbols.txt \
+  --start 2006-11-25 --end 2016-11-24 --cache .bars-cache-2006 --out bars-2006.csv
+```
+
+**必须使用新的 `--cache` 目录。** 缓存只按股票代码保存。如果用默认的 `.bars-cache`，脚本会直接返回已经缓存的 2016–2026 数据，不会重新抓取。
+
+### 运行
+
+```bash
+npm run build
+npm run backtest -- --data bars-2006.csv --long-only --select-split
+npm run backtest -- --data bars-2006.csv --long-only --select-split --strategy donchian-plan
+npm run backtest -- --data bars-2006.csv --strategy mean-reversion --null-model 20
+```
+
+不加 `--split-date`。
 
 ## 通过标准
 
@@ -26,6 +56,10 @@
 | 2. 均值回归            | `--null-model 20` 报告"全部"一行：随机 ≥ 基准的种子 ≤ 1/20                                                            |
 
 只检验这两条规则，所以 t 门槛用 2，不用 2.5。
+
+## 修订记录
+
+- 首次提交后、获取任何新数据之前修订：数据 A 的抓取区间从"入场 2006-01-01 起"改为"抓取 2006-11-25 ~ 2016-11-24"，因为接口每次最多返回 10 年，并且需要约 253 根K线预热。同时写明必须使用新的缓存目录。
 
 ## 已知限制
 
