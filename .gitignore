@@ -27,3 +27,8 @@ yarn-error.log*
 # 临时文件
 .tmp/
 .temp/
+
+# SPY 择时检验的数据（npm run timing），用 scripts/fetch-nasdaq-bars.mjs 抓取
+/spy-nasdaq.csv
+/spy-symbols.txt
+.spy-cache/
