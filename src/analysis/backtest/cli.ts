@@ -2,6 +2,7 @@
  * 离线回测命令行：读取 daily_bars 导出文件，运行唐奇安策略，按 R 输出报告。
  * 文件读写通过 io 参数注入，便于在测试中完全在内存中运行；本模块不访问网络。
  */
+import type { Candle } from '../../types.js';
 import { buildCandles, parseBars, type LoadReport } from './barsLoader.js';
 import { DonchianStrategy } from './strategies/DonchianStrategy.js';
 import {
@@ -9,8 +10,25 @@ import {
   toDonchianFilter,
   type FilterName,
 } from './donchianFilters.js';
-import { splitTradesByFilter, type FilterSplit } from './filterComparison.js';
-import { runNullModel, type NullDistribution } from './nullModel.js';
+import {
+  meetsFilterRule,
+  splitTradesByFilter,
+  type FilterComparison,
+  type FilterSplit,
+} from './filterComparison.js';
+import {
+  calibrateRandomEntry,
+  runNullModel,
+  runRandomEntry,
+  type NullDistribution,
+} from './nullModel.js';
+import {
+  RS_DECISION_RULE,
+  buildRankTable,
+  rankBuckets,
+  relativeStrengthFilter,
+  type RankTable,
+} from './relativeStrength.js';
 import {
   runPortfolioBacktest,
   type PortfolioResult,
@@ -32,7 +50,11 @@ export interface CliOptions {
   compare: boolean;
   filters?: FilterName[];
   nullModel?: number; // 随机入场对照的种子数
+  rsSplit?: boolean; // 按相对强弱拆分基准交易
 }
+
+/** --rs-split 的随机入场对照使用的种子数（只作描述） */
+const RS_CONTROL_SEEDS = 5;
 
 const FILTER_NAMES = Object.keys(BREAKOUT_FILTERS) as FilterName[];
 
@@ -51,7 +73,9 @@ export const CLI_USAGE = `用法: node dist/scripts/run-backtest.js --data <bars
   --compare                          对比 4 个过滤器：拆分基准交易，并附实际过滤后的运行结果
   --filter volume,structure,zone,volatility
                                      使用指定的过滤器组合（全部通过才入场）
-  --null-model <n>                   随机入场对照：用 n 个随机种子，比较基准与随机入场（建议 20）`;
+  --null-model <n>                   随机入场对照：用 n 个随机种子，比较基准与随机入场（建议 20）
+  --rs-split                         按信号日的相对强弱（12-1 动量）排名拆分基准交易，
+                                     附五分位表和随机入场对照`;
 
 export function parseCliArgs(argv: string[]): CliOptions {
   const opts: Partial<CliOptions> = {
@@ -125,6 +149,9 @@ export function parseCliArgs(argv: string[]): CliOptions {
       case '--compare':
         opts.compare = true;
         break;
+      case '--rs-split':
+        opts.rsSplit = true;
+        break;
       case '--null-model': {
         const n = number(i++, flag);
         if (!Number.isInteger(n) || n < 1) {
@@ -155,6 +182,11 @@ export function parseCliArgs(argv: string[]): CliOptions {
   if (!opts.data) throw new Error(`缺少 --data\n\n${CLI_USAGE}`);
   if (opts.nullModel && (opts.compare || opts.filters)) {
     throw new Error('--null-model 不能与 --compare 或 --filter 同时使用');
+  }
+  if (opts.rsSplit && (opts.nullModel || opts.compare || opts.filters)) {
+    throw new Error(
+      '--rs-split 不能与 --null-model、--compare 或 --filter 同时使用'
+    );
   }
   if (opts.compare && opts.filters) {
     throw new Error('--compare 会自动对比全部过滤器，不能与 --filter 同时使用');
@@ -333,6 +365,165 @@ export const DECISION_RULE =
   '① 样本外差值 > 0 且 t > 2；② 样本内差值也 > 0；③ 全部交易的保留比例 ≥ 30%。' +
   '4 个过滤器 × 2 种模式 × 2 段样本里，凭运气出现一个"好看"的结果并不罕见，只满足其中一项不算数。';
 
+function bucketTable(rows: [string, ReturnType<typeof rankBuckets>][]): string {
+  const first = rows[0]?.[1].buckets ?? [];
+  const head = first.map(b => `${fmt(b.from * 100, 0)}–${fmt(b.to * 100, 0)}%`);
+  return [
+    `| 区间 | ${head.join(' | ')} | 无法判断 |`,
+    `|---|${head.map(() => '---').join('|')}|---|`,
+    ...rows.map(
+      ([label, r]) =>
+        `| ${label} | ${r.buckets
+          .map(b => (b.count ? `${fmt(b.avgR, 3)}（${b.count}）` : '-'))
+          .join(' | ')} | ${r.undecided} |`
+    ),
+  ].join('\n');
+}
+
+const mean = (xs: number[]) =>
+  xs.length ? xs.reduce((s, x) => s + x, 0) / xs.length : NaN;
+
+/** 随机入场各种子的拆分结果：通过组、不通过组平均 R 和差值的均值，以及差值范围 */
+function controlRow(label: string, splits: FilterSplit[]): string {
+  const diffs = splits
+    .map(s => s.diffR)
+    .filter((d): d is number => d !== undefined);
+  const range = diffs.length
+    ? `${signed(Math.min(...diffs))} ~ ${signed(Math.max(...diffs))}`
+    : '-';
+  return (
+    `| ${label} | ${fmt(mean(splits.map(s => s.pass.count)), 0)} / ${fmt(mean(splits.map(s => s.fail.count)), 0)} | ` +
+    `${fmt(mean(splits.map(s => s.pass.avgR)), 3)} | ${fmt(mean(splits.map(s => s.fail.avgR)), 3)} | ` +
+    `${diffs.length ? signed(mean(diffs)) : '-'} | ${range} |`
+  );
+}
+
+async function relativeStrengthSections(args: {
+  result: PortfolioResult;
+  dataBySymbol: Record<string, Candle[]>;
+  table: RankTable;
+  splitDate?: Date;
+  splitLabel?: string;
+  opts: CliOptions;
+  io: CliIo;
+}): Promise<string[]> {
+  const { result, dataBySymbol, table, splitDate, splitLabel, opts, io } = args;
+  const filter = relativeStrengthFilter(table);
+  const split = (trades: SymbolTrade[]): FilterComparison =>
+    splitTradesByFilter(trades, dataBySymbol, filter, splitDate, {
+      undecidedAs: 'exclude',
+    });
+  const base = split(result.trades);
+  const label = filter.label;
+
+  const sections = [
+    '## 相对强弱拆分（主要对比）\n\n' +
+      '对基准的每笔交易，在信号日查它的 12-1 动量在当天全部股票中的百分位，' +
+      '前 20% 为通过组，其余为不通过组。无法判断的交易不计入任何一组，只在最后一列计数。\n\n' +
+      `### 全部交易\n\n${splitTable([[label, base.all]])}`,
+  ];
+  if (base.inSample && base.outOfSample) {
+    sections.push(
+      `### 样本内（入场日 < ${splitLabel}）\n\n${splitTable([[label, base.inSample]])}`,
+      `### 样本外（入场日 ≥ ${splitLabel}）\n\n${splitTable([[label, base.outOfSample]])}`
+    );
+  }
+  sections.push(
+    `**本模式${meetsFilterRule(base) ? '满足' : '不满足'}事先写定的标准。**`
+  );
+
+  // 五分位（只作描述）
+  const cut = splitDate?.getTime();
+  const bucketRows: [string, ReturnType<typeof rankBuckets>][] = [
+    ['全部', rankBuckets(result.trades, dataBySymbol, table)],
+  ];
+  if (cut !== undefined) {
+    bucketRows.push(
+      [
+        '样本内',
+        rankBuckets(
+          result.trades.filter(t => t.entryDate.getTime() < cut),
+          dataBySymbol,
+          table
+        ),
+      ],
+      [
+        '样本外',
+        rankBuckets(
+          result.trades.filter(t => t.entryDate.getTime() >= cut),
+          dataBySymbol,
+          table
+        ),
+      ]
+    );
+  }
+  sections.push(
+    '## 按相对强弱五分位（只作描述）\n\n' +
+      '每格为平均 R（交易数）。百分位越高，信号日的 12-1 动量越强。\n\n' +
+      bucketTable(bucketRows)
+  );
+
+  // 随机入场对照（只作描述）
+  const runOptions = {
+    backtestConfig: {
+      commissionPerTrade: opts.commission,
+      slippageBps: opts.slippageBps,
+      warmupBars: 56,
+    },
+    riskAtrMultiple: opts.riskAtr,
+  };
+  const probability = await calibrateRandomEntry(
+    dataBySymbol,
+    result.overall.tradeCount,
+    { ...runOptions, onProgress: io.progress }
+  );
+  const controls: FilterComparison[] = [];
+  for (let seed = 1; seed <= RS_CONTROL_SEEDS; seed++) {
+    const random = await runRandomEntry(
+      dataBySymbol,
+      probability,
+      seed,
+      runOptions
+    );
+    controls.push(split(random.trades));
+    io.progress?.(`随机种子 ${seed}/${RS_CONTROL_SEEDS}`);
+  }
+  const controlRows = [
+    controlRow('基准：全部', [base.all]),
+    controlRow(
+      `随机：全部（${RS_CONTROL_SEEDS} 个种子）`,
+      controls.map(c => c.all)
+    ),
+  ];
+  if (base.inSample && base.outOfSample) {
+    controlRows.push(
+      controlRow('基准：样本内', [base.inSample]),
+      controlRow(
+        '随机：样本内',
+        controls.map(c => c.inSample!)
+      ),
+      controlRow('基准：样本外', [base.outOfSample]),
+      controlRow(
+        '随机：样本外',
+        controls.map(c => c.outOfSample!)
+      )
+    );
+  }
+  sections.push(
+    '## 随机入场对照（只作描述）\n\n' +
+      `对随机入场的交易做同样的拆分。入场概率校准为每根K线 ${probability.toExponential(3)}，` +
+      `出场规则和风险单位与基准相同，只做多。随机行为 ${RS_CONTROL_SEEDS} 个种子的均值。` +
+      '如果随机入场的差值和基准差不多，说明差距来自选股本身，而不是"突破 + 相对强弱"。\n\n' +
+      [
+        '| 运行 | 通过 / 不通过 | 通过组平均 R | 不通过组平均 R | 差值 | 差值范围 |',
+        '|---|---|---|---|---|---|',
+        ...controlRows,
+      ].join('\n'),
+    RS_DECISION_RULE
+  );
+  return sections;
+}
+
 export async function runBacktestCli(
   argv: string[],
   io: CliIo
@@ -426,6 +617,18 @@ export async function runBacktestCli(
           ...Object.entries(nm.byYear).map(([y, d]) => nullRow(y, d)),
         ].join('\n'),
       NULL_DECISION_RULE
+    );
+  } else if (opts.rsSplit) {
+    sections.push(
+      ...(await relativeStrengthSections({
+        result,
+        dataBySymbol,
+        table: buildRankTable(dataBySymbol),
+        splitDate,
+        splitLabel: opts.splitDate,
+        opts,
+        io,
+      }))
     );
   } else if (opts.compare) {
     const splits = FILTER_NAMES.map(

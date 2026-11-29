@@ -2,7 +2,12 @@ import { describe, it, expect } from 'vitest';
 import type { Candle } from '../src/types.js';
 import type { SymbolTrade } from '../src/analysis/backtest/Portfolio.js';
 import type { BreakoutFilter } from '../src/analysis/backtest/donchianFilters.js';
-import { splitTradesByFilter } from '../src/analysis/backtest/filterComparison.js';
+import {
+  meetsFilterRule,
+  splitTradesByFilter,
+  type FilterComparison,
+  type FilterSplit,
+} from '../src/analysis/backtest/filterComparison.js';
 
 const t0 = Date.parse('2024-01-01T00:00:00Z');
 const DAY = 86400000;
@@ -96,6 +101,21 @@ describe('splitTradesByFilter', () => {
     expect(all.undecided).toBe(1);
   });
 
+  it('keeps undecided trades out of both groups when told to exclude them', () => {
+    const { all } = splitTradesByFilter(
+      [...trades, trade(9, 3)],
+      data,
+      evenFilter(),
+      undefined,
+      { undecidedAs: 'exclude' }
+    );
+    expect(all.pass.count).toBe(2);
+    expect(all.fail.count).toBe(3);
+    expect(all.pass.avgR).toBeCloseTo(1, 12);
+    expect(all.undecided).toBe(1);
+    expect(all.keptFraction).toBeCloseTo(0.4, 12);
+  });
+
   it('splits in-sample and out-of-sample by entry date', () => {
     const res = splitTradesByFilter(
       trades,
@@ -126,5 +146,52 @@ describe('splitTradesByFilter', () => {
     );
     expect(all.fail.count).toBe(0);
     expect(all.diffR).toBeUndefined();
+  });
+});
+
+describe('meetsFilterRule', () => {
+  const split = (over: Partial<FilterSplit>): FilterSplit => ({
+    pass: { count: 50, avgR: 0.5, winRate: 0.5, profitFactor: 1, sdR: 1 },
+    fail: { count: 50, avgR: 0.1, winRate: 0.4, profitFactor: 1, sdR: 1 },
+    undecided: 0,
+    keptFraction: 0.5,
+    diffR: 0.4,
+    se: 0.1,
+    t: 4,
+    ...over,
+  });
+  const good: FilterComparison = {
+    all: split({}),
+    inSample: split({ t: 0.5 }),
+    outOfSample: split({}),
+  };
+
+  it('passes when all three conditions hold', () => {
+    expect(meetsFilterRule(good)).toBe(true);
+  });
+
+  it('fails when the out-of-sample t is 2 or less', () => {
+    expect(meetsFilterRule({ ...good, outOfSample: split({ t: 2 }) })).toBe(
+      false
+    );
+  });
+
+  it('fails when the in-sample difference is not positive', () => {
+    expect(meetsFilterRule({ ...good, inSample: split({ diffR: 0 }) })).toBe(
+      false
+    );
+  });
+
+  it('fails when less than 30% of the trades are kept', () => {
+    expect(
+      meetsFilterRule({ ...good, all: split({ keptFraction: 0.29 }) })
+    ).toBe(false);
+  });
+
+  it('fails without a sample split or with undefined statistics', () => {
+    expect(meetsFilterRule({ all: split({}) })).toBe(false);
+    expect(
+      meetsFilterRule({ ...good, outOfSample: split({ t: undefined }) })
+    ).toBe(false);
   });
 });

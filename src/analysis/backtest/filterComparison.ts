@@ -5,7 +5,9 @@
  * 之后可能做一笔基准当时因为持仓而错过的交易，所以那不是基准交易的子集。
  * 拆分基准自己的交易，比较的才是同一批交易里"过滤器选中的"和"被排除的"。
  *
- * 无法判断（undecided）的交易归入通过组，与回测时的处理一致，并单独计数。
+ * 无法判断（undecided）的交易默认归入通过组，与回测时的处理一致，并单独计数；
+ * undecidedAs: 'exclude' 时不计入任何一组（例如需要很长历史的过滤器，
+ * 早期交易全部无法判断，归入通过组会让通过组混入大量未经过滤的交易）。
  */
 import type { Candle } from '../../types.js';
 import type { SymbolTrade } from './Portfolio.js';
@@ -20,7 +22,7 @@ export interface GroupStats {
 }
 
 export interface FilterSplit {
-  pass: GroupStats; // 含无法判断的交易
+  pass: GroupStats; // 默认含无法判断的交易
   fail: GroupStats;
   undecided: number;
   keptFraction: number; // 通过组交易数 ÷ 总交易数
@@ -84,13 +86,16 @@ export interface FilterComparison {
  * @param trades 基准回测的交易（需要 signalIdx 和 rMultiple）
  * @param dataBySymbol 回测使用的K线，过滤器只会看到信号日及之前的部分
  * @param splitDate 按入场日期切分样本内/样本外
+ * @param options.undecidedAs 无法判断的交易归入通过组（默认）或不计入任何一组
  */
 export function splitTradesByFilter(
   trades: SymbolTrade[],
   dataBySymbol: Record<string, Candle[]>,
   filter: BreakoutFilter,
-  splitDate?: Date
+  splitDate?: Date,
+  options: { undecidedAs?: 'pass' | 'exclude' } = {}
 ): FilterComparison {
+  const { undecidedAs = 'pass' } = options;
   type Row = {
     r: number;
     verdict: 'pass' | 'fail' | 'undecided';
@@ -111,7 +116,13 @@ export function splitTradesByFilter(
 
   const build = (subset: Row[]) =>
     compare(
-      subset.filter(x => x.verdict !== 'fail').map(x => x.r),
+      subset
+        .filter(
+          x =>
+            x.verdict === 'pass' ||
+            (x.verdict === 'undecided' && undecidedAs === 'pass')
+        )
+        .map(x => x.r),
       subset.filter(x => x.verdict === 'fail').map(x => x.r),
       subset.filter(x => x.verdict === 'undecided').length
     );
@@ -123,4 +134,20 @@ export function splitTradesByFilter(
     result.outOfSample = build(rows.filter(x => x.entry >= cut));
   }
   return result;
+}
+
+/**
+ * 事先写定的过滤器标准（见 cli.ts 的 DECISION_RULE）：
+ * ① 样本外差值 > 0 且 t > 2；② 样本内差值 > 0；③ 全部交易的保留比例 ≥ 30%。
+ * 没有样本切分或统计量无法计算时不满足。
+ */
+export function meetsFilterRule(c: FilterComparison): boolean {
+  const { all, inSample, outOfSample } = c;
+  if (!inSample || !outOfSample) return false;
+  return (
+    (outOfSample.diffR ?? 0) > 0 &&
+    (outOfSample.t ?? 0) > 2 &&
+    (inSample.diffR ?? 0) > 0 &&
+    all.keptFraction >= 0.3
+  );
 }

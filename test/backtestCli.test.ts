@@ -75,6 +75,16 @@ describe('parseCliArgs', () => {
     ).toThrow(/--compare/);
   });
 
+  it('reads --rs-split', () => {
+    expect(parseCliArgs(['--data', 'x', '--rs-split']).rsSplit).toBe(true);
+    expect(() =>
+      parseCliArgs(['--data', 'x', '--rs-split', '--compare'])
+    ).toThrow(/--rs-split/);
+    expect(() =>
+      parseCliArgs(['--data', 'x', '--rs-split', '--null-model', '5'])
+    ).toThrow(/--rs-split/);
+  });
+
   it('rejects a missing --data, an unknown option and a bad number', () => {
     expect(() => parseCliArgs([])).toThrow(/--data/);
     expect(() => parseCliArgs(['--data', 'x', '--bogus'])).toThrow(/--bogus/);
@@ -234,5 +244,30 @@ describe('runBacktestCli', () => {
     expect(text).toContain('逐年');
     expect(text).toContain('判断标准');
     expect(progress.some(m => m.includes('随机种子 2/2'))).toBe(true);
+  });
+
+  it('splits the baseline by relative strength using --rs-split', async () => {
+    const { io } = memoryIo({ 'bars.csv': csv });
+    const text = await runBacktestCli(
+      [
+        '--data',
+        'bars.csv',
+        '--long-only',
+        '--rs-split',
+        '--split-date',
+        '2020-03-01',
+      ],
+      io
+    );
+    expect(text).toContain('相对强弱拆分');
+    expect(text).toContain('相对强弱前 20%');
+    expect(text).toContain('五分位');
+    expect(text).toContain('随机入场对照');
+    expect(text).toContain('12-1 动量');
+    // 合成数据只有 2 只股票、91 根K线，排名全部无法判断，不计入任何一组
+    expect(text).toMatch(
+      /\| 相对强弱前 20% \| 0 \/ 0 \| 0% \| - \| - \| - \| - \| 2 \|/
+    );
+    expect(text).toContain('不满足');
   });
 });

@@ -78,49 +78,93 @@ const year = (t: SymbolTrade) => String(t.entryDate.getUTCFullYear());
 /** 校准用的种子与正式种子分开，避免校准结果影响分布 */
 const CALIBRATION_SEED_BASE = 1_000_000;
 
+interface RandomRunOptions {
+  backtestConfig: Partial<BacktestConfig>;
+  splitDate?: Date;
+  riskAtrMultiple?: number;
+}
+
+/** 用给定的入场概率和种子跑一次随机入场（只做多） */
+export function runRandomEntry(
+  dataBySymbol: Record<string, Candle[]>,
+  probability: number,
+  seed: number,
+  options: RandomRunOptions
+): Promise<PortfolioResult> {
+  const { backtestConfig, splitDate, riskAtrMultiple = 2 } = options;
+  return runPortfolioBacktest(
+    dataBySymbol,
+    symbol =>
+      RandomEntryStrategy({ probability, seed, symbol, riskAtrMultiple }),
+    { ...backtestConfig, allowShort: false, splitDate }
+  );
+}
+
+/**
+ * 校准入场概率，让随机交易数接近 targetTrades：
+ * 先按"目标交易数 ÷ 可入场K线数"估算，再用校准专用的种子试跑并按交易数比例调整。
+ */
+export async function calibrateRandomEntry(
+  dataBySymbol: Record<string, Candle[]>,
+  targetTrades: number,
+  options: RandomRunOptions & {
+    calibrationRounds?: number;
+    // eslint-disable-next-line no-unused-vars -- 函数类型参数名的误报
+    onProgress?: (message: string) => void;
+  }
+): Promise<number> {
+  const { calibrationRounds = 2, onProgress } = options;
+  const warmup = Math.max(options.backtestConfig.warmupBars ?? 50, 55);
+  const eligibleBars = Object.values(dataBySymbol).reduce(
+    (s, c) => s + Math.max(0, c.length - 1 - warmup),
+    0
+  );
+  let probability =
+    eligibleBars > 0 ? Math.min(1, targetTrades / eligibleBars) : 0;
+  for (let round = 0; round < calibrationRounds && targetTrades > 0; round++) {
+    const trial = await runRandomEntry(
+      dataBySymbol,
+      probability,
+      CALIBRATION_SEED_BASE + round,
+      options
+    );
+    const got = trial.overall.tradeCount;
+    onProgress?.(
+      `校准 ${round + 1}/${calibrationRounds}：概率 ${probability.toExponential(3)}，交易数 ${got}（目标 ${targetTrades}）`
+    );
+    if (got > 0) probability = Math.min(1, probability * (targetTrades / got));
+  }
+  return probability;
+}
+
 export async function runNullModel(
   dataBySymbol: Record<string, Candle[]>,
   baseline: PortfolioResult,
   options: NullModelOptions
 ): Promise<NullModelResult> {
-  const {
-    seeds,
-    backtestConfig,
-    splitDate,
-    riskAtrMultiple = 2,
-    calibrationRounds = 2,
-    onProgress,
-  } = options;
-  const config = { ...backtestConfig, allowShort: false };
-  const run = (probability: number, seed: number) =>
-    runPortfolioBacktest(
-      dataBySymbol,
-      symbol =>
-        RandomEntryStrategy({ probability, seed, symbol, riskAtrMultiple }),
-      config
-    );
+  const { seeds, splitDate, onProgress } = options;
+  const runOptions = {
+    backtestConfig: options.backtestConfig,
+    riskAtrMultiple: options.riskAtrMultiple,
+  };
 
   // 1. 校准入场概率
   const target = baseline.overall.tradeCount;
-  const warmup = Math.max(config.warmupBars ?? 50, 55);
-  const eligibleBars = Object.values(dataBySymbol).reduce(
-    (s, c) => s + Math.max(0, c.length - 1 - warmup),
-    0
-  );
-  let probability = eligibleBars > 0 ? Math.min(1, target / eligibleBars) : 0;
-  for (let round = 0; round < calibrationRounds && target > 0; round++) {
-    const trial = await run(probability, CALIBRATION_SEED_BASE + round);
-    const got = trial.overall.tradeCount;
-    onProgress?.(
-      `校准 ${round + 1}/${calibrationRounds}：概率 ${probability.toExponential(3)}，交易数 ${got}（目标 ${target}）`
-    );
-    if (got > 0) probability = Math.min(1, probability * (target / got));
-  }
+  const probability = await calibrateRandomEntry(dataBySymbol, target, {
+    ...runOptions,
+    calibrationRounds: options.calibrationRounds,
+    onProgress,
+  });
 
   // 2. 正式运行
   const runs: SymbolTrade[][] = [];
   for (let seed = 1; seed <= seeds; seed++) {
-    const result = await run(probability, seed);
+    const result = await runRandomEntry(
+      dataBySymbol,
+      probability,
+      seed,
+      runOptions
+    );
     runs.push(result.trades);
     onProgress?.(
       `随机种子 ${seed}/${seeds}：交易数 ${result.overall.tradeCount}，平均 R ${result.overall.avgR.toFixed(3)}`

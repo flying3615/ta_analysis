@@ -26,7 +26,7 @@ type Direction = 'long' | 'short';
 
 /* eslint-disable no-unused-vars -- 函数类型参数名的误报 */
 export interface BreakoutFilter {
-  name: FilterName;
+  name: string;
   label: string;
   evaluate: (
     history: Candle[],
