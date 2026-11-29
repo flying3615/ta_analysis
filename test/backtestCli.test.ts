@@ -94,6 +94,22 @@ describe('parseCliArgs', () => {
     ).toThrow(/--select-split/);
   });
 
+  it('reads --strategy mean-reversion and rejects Donchian-only options with it', () => {
+    expect(
+      parseCliArgs(['--data', 'x', '--strategy', 'mean-reversion']).strategy
+    ).toBe('mean-reversion');
+    for (const extra of [
+      ['--compare'],
+      ['--filter', 'volume'],
+      ['--rs-split'],
+      ['--select-split'],
+    ]) {
+      expect(() =>
+        parseCliArgs(['--data', 'x', '--strategy', 'mean-reversion', ...extra])
+      ).toThrow(/mean-reversion/);
+    }
+  });
+
   it('rejects a missing --data, an unknown option and a bad number', () => {
     expect(() => parseCliArgs([])).toThrow(/--data/);
     expect(() => parseCliArgs(['--data', 'x', '--bogus'])).toThrow(/--bogus/);
@@ -305,5 +321,25 @@ describe('runBacktestCli', () => {
       /\| 长期趋势 \| 0 \/ 0 \| 0% \| - \| - \| - \| - \| 2 \|/
     );
     expect(text).toMatch(/长期趋势：不满足/);
+  });
+
+  it('runs the mean-reversion strategy with its own null model', async () => {
+    const { io } = memoryIo({ 'bars.csv': csv });
+    const text = await runBacktestCli(
+      [
+        '--data',
+        'bars.csv',
+        '--strategy',
+        'mean-reversion',
+        '--null-model',
+        '2',
+      ],
+      io
+    );
+    expect(text).toContain('MeanReversion');
+    expect(text).toContain('每笔平均收益率');
+    expect(text).toContain('上升趋势中随便哪一天');
+    expect(text).toContain('RSI(2) < 10');
+    expect(text).not.toContain('唐奇安突破本身有优势');
   });
 });

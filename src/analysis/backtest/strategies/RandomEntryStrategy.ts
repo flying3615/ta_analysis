@@ -8,7 +8,7 @@
  * - 随机数由 seed 和股票代码共同决定，同样的输入总是得到同样的入场
  */
 import type { Candle } from '../../../types.js';
-import type { Signal, Strategy } from '../Backtester.js';
+import type { PositionContext, Signal, Strategy } from '../Backtester.js';
 import {
   ENTRY_CHANNEL_SESSIONS,
   donchianAtr,
@@ -20,7 +20,20 @@ export interface RandomEntryParams {
   seed: number;
   symbol: string; // 参与随机数种子，让不同股票的入场相互独立
   riskAtrMultiple?: number; // 默认 2
+  /** 哪些空仓K线可以入场（只在这些K线上抽随机数）；默认 i ≥ 55 */
+  eligible?: EligibleBar;
+  /** 持仓时的出场规则；默认与唐奇安相同 */
+  exit?: ExitRule;
 }
+
+/* eslint-disable no-unused-vars -- 函数类型参数名的误报 */
+export type EligibleBar = (history: Candle[], i: number) => boolean;
+export type ExitRule = (
+  history: Candle[],
+  i: number,
+  position: PositionContext
+) => Signal | null;
+/* eslint-enable no-unused-vars */
 
 /** 32 位 FNV-1a 字符串哈希 */
 function hashString(text: string): number {
@@ -45,14 +58,22 @@ function mulberry32(seed: number): () => number {
 }
 
 export function RandomEntryStrategy(params: RandomEntryParams): Strategy {
-  const { probability, seed, symbol, riskAtrMultiple = 2 } = params;
+  const {
+    probability,
+    seed,
+    symbol,
+    riskAtrMultiple = 2,
+    eligible,
+    exit = donchianExitSignal,
+  } = params;
   const random = mulberry32(hashString(`${seed}:${symbol}`));
 
   return {
     name: 'RandomEntry',
     generateSignal(history: Candle[], i, position): Signal | null {
-      if (position) return donchianExitSignal(history, i, position);
+      if (position) return exit(history, i, position);
       if (i < ENTRY_CHANNEL_SESSIONS) return null;
+      if (eligible && !eligible(history, i)) return null;
       // 每根有资格的空仓K线都抽一次随机数，保证入场序列只由种子决定
       if (random() >= probability) return null;
       const atr = donchianAtr(history.slice(i - ENTRY_CHANNEL_SESSIONS, i + 1));

@@ -6,6 +6,13 @@ import type { Candle } from '../../types.js';
 import { buildCandles, parseBars, type LoadReport } from './barsLoader.js';
 import { DonchianStrategy } from './strategies/DonchianStrategy.js';
 import {
+  MR_DECISION_RULE,
+  MR_RULE,
+  MeanReversionStrategy,
+  meanReversionEligible,
+  meanReversionExit,
+} from './strategies/MeanReversionStrategy.js';
+import {
   BREAKOUT_FILTERS,
   toDonchianFilter,
   type BreakoutFilter,
@@ -44,7 +51,7 @@ import {
 
 export interface CliOptions {
   data: string;
-  strategy: 'donchian' | 'donchian-plan';
+  strategy: 'donchian' | 'donchian-plan' | 'mean-reversion';
   longOnly: boolean;
   commission: number;
   slippageBps: number;
@@ -67,7 +74,9 @@ const FILTER_NAMES = Object.keys(BREAKOUT_FILTERS) as FilterName[];
 
 export const CLI_USAGE = `用法: node dist/scripts/run-backtest.js --data <bars.csv|bars.json> [选项]
 
-  --strategy donchian|donchian-plan  唐奇安突破，或突破 + 入场计划（默认 donchian）
+  --strategy donchian|donchian-plan|mean-reversion
+                                     唐奇安突破、突破 + 入场计划（默认 donchian），
+                                     或均值回归（200 日均线之上 RSI(2) < 10，只做多）
   --long-only                        只做多
   --commission <n>                   每次开仓/平仓的固定手续费（默认 0）
   --slippage-bps <n>                 滑点，基点（默认 5）
@@ -117,8 +126,14 @@ export function parseCliArgs(argv: string[]): CliOptions {
         break;
       case '--strategy': {
         const s = value(i++, flag);
-        if (s !== 'donchian' && s !== 'donchian-plan') {
-          throw new Error(`未知策略 ${s}，可选 donchian 或 donchian-plan`);
+        if (
+          s !== 'donchian' &&
+          s !== 'donchian-plan' &&
+          s !== 'mean-reversion'
+        ) {
+          throw new Error(
+            `未知策略 ${s}，可选 donchian、donchian-plan 或 mean-reversion`
+          );
         }
         opts.strategy = s;
         break;
@@ -194,6 +209,14 @@ export function parseCliArgs(argv: string[]): CliOptions {
   if (!opts.data) throw new Error(`缺少 --data\n\n${CLI_USAGE}`);
   if (opts.nullModel && (opts.compare || opts.filters)) {
     throw new Error('--null-model 不能与 --compare 或 --filter 同时使用');
+  }
+  if (
+    opts.strategy === 'mean-reversion' &&
+    (opts.compare || opts.filters || opts.rsSplit || opts.selectSplit)
+  ) {
+    throw new Error(
+      'mean-reversion 不能与 --compare、--filter、--rs-split 或 --select-split 同时使用（它们只适用于唐奇安）'
+    );
   }
   if (
     opts.selectSplit &&
@@ -679,6 +702,18 @@ async function relativeStrengthSections(args: {
   return sections;
 }
 
+/** 每笔净收益率（净盈亏 ÷ 入场金额）的平均值和中位数 */
+function returnPctLine(trades: SymbolTrade[]): string {
+  const rs = trades
+    .filter(t => t.entryPrice > 0 && t.qty > 0)
+    .map(t => (t.netPnl / (t.entryPrice * t.qty)) * 100)
+    .sort((a, b) => a - b);
+  if (rs.length === 0) return '每笔平均收益率：-';
+  const avg = rs.reduce((s, r) => s + r, 0) / rs.length;
+  const mid = rs[Math.floor(rs.length / 2)];
+  return `每笔平均收益率（净）：${signed(avg, 3)}%，中位数 ${signed(mid, 3)}%`;
+}
+
 export async function runBacktestCli(
   argv: string[],
   io: CliIo
@@ -690,6 +725,7 @@ export async function runBacktestCli(
   const { dataBySymbol, report } = buildCandles(rows, { adjust: opts.adjust });
 
   const mode = opts.strategy === 'donchian-plan' ? 'entryPlan' : 'breakout';
+  const meanReversion = opts.strategy === 'mean-reversion';
   const splitDate = opts.splitDate
     ? new Date(`${opts.splitDate}T00:00:00Z`)
     : undefined;
@@ -699,12 +735,16 @@ export async function runBacktestCli(
     const resultPromise = runPortfolioBacktest(
       dataBySymbol,
       () =>
-        DonchianStrategy({
-          mode,
-          longOnly: opts.longOnly,
-          riskAtrMultiple: opts.riskAtr,
-          filter: filters ? toDonchianFilter(filters, undecided) : undefined,
-        }),
+        meanReversion
+          ? MeanReversionStrategy({ riskAtrMultiple: opts.riskAtr })
+          : DonchianStrategy({
+              mode,
+              longOnly: opts.longOnly,
+              riskAtrMultiple: opts.riskAtr,
+              filter: filters
+                ? toDonchianFilter(filters, undecided)
+                : undefined,
+            }),
       {
         commissionPerTrade: opts.commission,
         slippageBps: opts.slippageBps,
@@ -716,8 +756,11 @@ export async function runBacktestCli(
     return resultPromise.then(result => ({ result, undecided }));
   };
 
-  const strategyName =
-    mode === 'entryPlan' ? 'DonchianEntryPlan' : 'DonchianBreakout';
+  const strategyName = meanReversion
+    ? 'MeanReversion'
+    : mode === 'entryPlan'
+      ? 'DonchianEntryPlan'
+      : 'DonchianBreakout';
   const { result, undecided } = await run(opts.filters);
 
   const sections = [
@@ -734,6 +777,9 @@ export async function runBacktestCli(
     );
   }
   sections.push(`## 全部交易\n\n${metricsTable(result.overall)}`);
+  if (meanReversion) {
+    sections.push(returnPctLine(result.trades));
+  }
   if (result.inSample && result.outOfSample) {
     sections.push(
       `## 样本内（入场日 < ${opts.splitDate}）\n\n${metricsTable(result.inSample)}`,
@@ -752,6 +798,13 @@ export async function runBacktestCli(
         warmupBars: 56,
       },
       onProgress: io.progress,
+      ...(meanReversion
+        ? {
+            eligible: meanReversionEligible,
+            exit: meanReversionExit,
+            calibrationRounds: 3,
+          }
+        : {}),
     });
     const rowsOut = [nullRow('全部', nm.overall)];
     if (nm.inSample && nm.outOfSample) {
@@ -771,7 +824,7 @@ export async function runBacktestCli(
           ...NULL_HEADER,
           ...Object.entries(nm.byYear).map(([y, d]) => nullRow(y, d)),
         ].join('\n'),
-      NULL_DECISION_RULE
+      ...(meanReversion ? [MR_RULE, MR_DECISION_RULE] : [NULL_DECISION_RULE])
     );
   } else if (opts.rsSplit) {
     sections.push(

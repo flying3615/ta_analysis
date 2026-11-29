@@ -13,7 +13,11 @@ import {
   type PortfolioResult,
   type SymbolTrade,
 } from './Portfolio.js';
-import { RandomEntryStrategy } from './strategies/RandomEntryStrategy.js';
+import {
+  RandomEntryStrategy,
+  type EligibleBar,
+  type ExitRule,
+} from './strategies/RandomEntryStrategy.js';
 
 export interface NullDistribution {
   baseline: number; // 基准的平均 R
@@ -54,6 +58,8 @@ export interface NullModelOptions {
   splitDate?: Date;
   riskAtrMultiple?: number;
   calibrationRounds?: number; // 默认 2
+  eligible?: EligibleBar; // 随机入场可以使用的K线；默认 i ≥ 55
+  exit?: ExitRule; // 出场规则；默认与唐奇安相同
   // eslint-disable-next-line no-unused-vars -- 函数类型参数名的误报
   onProgress?: (message: string) => void;
 }
@@ -82,6 +88,8 @@ interface RandomRunOptions {
   backtestConfig: Partial<BacktestConfig>;
   splitDate?: Date;
   riskAtrMultiple?: number;
+  eligible?: EligibleBar;
+  exit?: ExitRule;
 }
 
 /** 用给定的入场概率和种子跑一次随机入场（只做多） */
@@ -91,11 +99,24 @@ export function runRandomEntry(
   seed: number,
   options: RandomRunOptions
 ): Promise<PortfolioResult> {
-  const { backtestConfig, splitDate, riskAtrMultiple = 2 } = options;
+  const {
+    backtestConfig,
+    splitDate,
+    riskAtrMultiple = 2,
+    eligible,
+    exit,
+  } = options;
   return runPortfolioBacktest(
     dataBySymbol,
     symbol =>
-      RandomEntryStrategy({ probability, seed, symbol, riskAtrMultiple }),
+      RandomEntryStrategy({
+        probability,
+        seed,
+        symbol,
+        riskAtrMultiple,
+        eligible,
+        exit,
+      }),
     { ...backtestConfig, allowShort: false, splitDate }
   );
 }
@@ -146,6 +167,8 @@ export async function runNullModel(
   const runOptions = {
     backtestConfig: options.backtestConfig,
     riskAtrMultiple: options.riskAtrMultiple,
+    eligible: options.eligible,
+    exit: options.exit,
   };
 
   // 1. 校准入场概率
