@@ -23,7 +23,8 @@
     "publish:major": "npm version major",
     "run:crypto": "node dist/scripts/run-crypto.js",
     "run:binance": "node dist/scripts/run-binance-spot.js",
-    "backtest": "node dist/scripts/run-backtest.js"
+    "backtest": "node dist/scripts/run-backtest.js",
+    "timing": "node dist/scripts/run-timing.js"
   },
   "keywords": [
     "stock",
